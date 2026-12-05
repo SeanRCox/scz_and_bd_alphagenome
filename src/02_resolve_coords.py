@@ -1,57 +1,20 @@
 """
-===============================================================================
-STEP 2: MOVE THE CANDIDATES TO GRCh38 AND ORIENT THEIR ALLELES
-===============================================================================
+STEP 2: MOVE CANDIDATES TO GRCh38 AND ORIENT ALLELES
 
-Why this step exists
---------------------
-Step 1 left every SNP on hg19 (the build the GWAS and fine-mapping used),
-with GWAS alleles a1/a2. The AlphaGenome Atlas works on GRCh38 and scores
-a change from the genome's REFERENCE base (REF) to an ALTERNATE base (ALT).
-So each SNP needs:
-  - its GRCh38 position,
-  - which of a1/a2 is the genome's REF and which is the ALT,
-  - its GWAS z-score re-expressed for the ALT allele (so later steps can
-    line up "risk allele" with AlphaGenome's ALT-vs-REF prediction).
+This maps the Step 1 candidate SNPs to GRCh38 and expresses each GWAS
+z-score for the genome REF/ALT orientation.
 
-What this script does
----------------------
-  a. Reads data/interim/candidates.csv from Step 1 (BD + SCZ stacked).
-  b. Looks up every unique rs ID on MyVariant.info with assembly=hg38.
-     MyVariant returns one hit per dbSNP allele, as an HGVS ID such as
-     "chr7:g.2029867G>A" (chromosome, GRCh38 position, REF>ALT).
-     Answers are cached in data/interim/myvariant_hg38_cache.csv, so the
-     web lookup runs only once.
-  c. For each SNP, picks the MyVariant hit whose {REF, ALT} matches the
-     GWAS alleles {a1, a2}:
-       - same strand      : {REF, ALT} == {a1, a2}
-       - opposite strand  : {REF, ALT} == {complement(a1), complement(a2)}
-     A/T and C/G SNPs ("palindromic") look identical on both strands, so
-     their strand cannot be checked from alleles alone; they are assumed
-     to be on the same strand and flagged (palindromic = True) so they
-     can be excluded in a sensitivity analysis.
-  d. Drops SNPs that could not be placed: rs ID not found, no hit whose
-     alleles match, or a hit on a different chromosome than in Step 1.
-  e. Adds:
-       pos_hg38      GRCh38 position (1-based)
-       ref, alt      genome REF and ALT bases (GRCh38, + strand)
-       a1_is_alt     True if the GWAS effect allele a1 is the ALT base
-       z_alt         GWAS z-score for the ALT allele
-                     (= z if a1 is ALT, = -z if a1 is REF)
-       strand_flip   True if the GWAS alleles were on the opposite strand
-       palindromic   True for A/T and C/G SNPs
-       variant_id    "chr7:2029867:G>A", the key later steps use to match
-                     Atlas results back to SNPs
-  f. Writes data/interim/candidates_hg38.csv.
+Processing
+  a. Read candidates.csv from Step 1.
+  b. Resolve unique rs IDs through MyVariant, with a cached hg38 lookup.
+  c. Match GWAS alleles to dbSNP REF/ALT on either strand.
+  d. Drop unmatched variants and chromosome mismatches.
+  e. Add GRCh38 coordinates, strand flags, z_alt and variant_id.
 
-Applied identically to BD and SCZ. Counts per disorder are printed after
-every filter and saved to step2_summary.csv.
+Outputs
+  candidates_hg38.csv    candidates in GRCh38 REF/ALT orientation
+  step2_unresolved.csv   dropped SNP rows and the reason
 
-Outputs (<repo>/data/interim/)
-  candidates_hg38.csv     Step 1 columns + the new columns above
-  step2_summary.csv       rows / SNPs / loci per disorder after each filter
-  step2_unresolved.csv    every dropped SNP with the reason
-===============================================================================
 """
 
 import os
@@ -62,26 +25,29 @@ import numpy as np
 import pandas as pd
 import requests
 
+
+
+# Paths are built from the repo root (the folder ABOVE src/).
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INTERIM = os.path.join(ROOT, "data", "interim")
 
 IN_FILE = os.path.join(INTERIM, "candidates.csv")
 OUT_FILE = os.path.join(INTERIM, "candidates_hg38.csv")
 CACHE_FILE = os.path.join(INTERIM, "myvariant_hg38_cache.csv")
+UNRESOLVED_FILE = os.path.join(INTERIM, "step2_unresolved.csv")
 
 MYVARIANT_URL = "https://myvariant.info/v1/query"
 BATCH_SIZE = 1000      # MyVariant accepts up to 1000 IDs per POST
-PAUSE_SECONDS = 1.0    # wait between batches
+PAUSE_SECONDS = 1.0    # wait between batches, to be polite to the server
 
-# Base complements
+# Base complements, for strand flips.
 COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 
-# ---------------------------------------------------------------------------
-# b. MyVariant lookup (with cache)
-# ---------------------------------------------------------------------------
+
 
 # HGVS IDs for SNVs look like "chr7:g.2029867G>A".
 HGVS_SNV = re.compile(r"^chr(\w+):g\.(\d+)([ACGT])>([ACGT])$")
+
 
 def query_myvariant(rsids):
     """Ask MyVariant for the GRCh38 HGVS IDs of a list of rs IDs.
@@ -94,8 +60,6 @@ def query_myvariant(rsids):
     rows = []
     for i in range(0, len(rsids), BATCH_SIZE):
         batch = rsids[i:i + BATCH_SIZE]
-        print(f"    querying MyVariant {i + 1}-{i + len(batch)} "
-              f"of {len(rsids)}")
 
         # Up to 3 attempts per batch, in case of a temporary network error.
         for attempt in range(3):
@@ -114,8 +78,7 @@ def query_myvariant(rsids):
                 resp.raise_for_status()
                 hits = resp.json()
                 break
-            except requests.exceptions.RequestException as e:
-                print(f"    attempt {attempt + 1} failed: {e}")
+            except requests.exceptions.RequestException:
                 time.sleep(5)
         else:
             raise RuntimeError("MyVariant failed 3 times; try again later.")
@@ -154,8 +117,6 @@ def lookup_hg38(rsids):
                                       "ref", "alt"])
 
     missing = sorted(set(rsids) - set(cache["rsid"]))
-    print(f"  {len(rsids) - len(missing)} rs IDs in cache, "
-          f"{len(missing)} to look up")
     if missing:
         new = query_myvariant(missing)
         cache = pd.concat([cache, new], ignore_index=True)
@@ -163,9 +124,6 @@ def lookup_hg38(rsids):
     return cache[cache["rsid"].isin(rsids)]
 
 
-# ---------------------------------------------------------------------------
-# c. Match GWAS alleles to genome REF/ALT
-# ---------------------------------------------------------------------------
 
 def flip(base):
     """Complement of one base (A<->T, C<->G)."""
@@ -238,14 +196,10 @@ def orient(snps, hits):
     return good, dropped
 
 
-# ---------------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------------
 
 def main():
     # a. Load Step 1 output.
     snps = pd.read_csv(IN_FILE, dtype={"cs_id": str, "chr": str})
-    print("\n=== Step 2: GRCh38 coordinates and allele orientation ===")
 
     # b. Look up every unique rs ID (BD and SCZ together, one cache).
     hits = lookup_hg38(sorted(snps["rsid"].unique()))
@@ -253,17 +207,13 @@ def main():
     # c-d. Match alleles, drop what can't be placed.
     good, dropped = orient(snps, hits)
 
-    print("\n  Dropped SNP rows by reason:")
-    if len(dropped):
-        print(dropped.groupby(["disorder", "reason"]).size().to_string())
-    else:
-        print("    none")
-
-    # f. Save. Step 1 columns first, new columns after
+    # f. Save. Step 1 columns first, new columns after.
     cols = ["disorder", "locus_id", "cs_id", "rsid", "chr", "pos_hg19",
             "pos_hg38", "ref", "alt", "a1", "a2", "a1_is_alt", "z", "z_alt",
             "strand_flip", "palindromic", "pip", "label", "variant_id"]
     good[cols].to_csv(OUT_FILE, index=False)
+    dropped.to_csv(UNRESOLVED_FILE, index=False)
+
 
 if __name__ == "__main__":
     main()

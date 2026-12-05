@@ -1,80 +1,22 @@
 """
-===============================================================================
-STEP 3: BUILD A MATCHED BACKGROUND SET OF CONTROL SNPs
-===============================================================================
+STEP 3: BUILD A MATCHED BACKGROUND SET
 
-Why this step exists
---------------------
-Q1 asks: do fine-mapped candidate SNPs have larger predicted brain effects
-than "ordinary" SNPs? To answer that fairly, each candidate needs control
-SNPs that are similar to it in the two properties known to affect
-predicted regulatory effects regardless of disease:
-  - allele frequency (common vs rarer SNPs differ systematically), and
-  - distance to the nearest gene start (TSS) (SNPs near promoters score
-    higher in almost any regulatory model).
-If controls differed on these, a "candidates score higher" result could
-just mean "candidates sit closer to genes".
+This builds control SNPs for the Q1 candidates, matched on MAF and distance
+to the nearest protein-coding gene TSS.
 
-What this script does
----------------------
-  a. Loads the Step 2 table (candidates_hg38.csv) and keeps candidates
-     with PIP >= 0.01 (the SNPs Q1 uses). One control set is built per
-     (disorder, rsid); a SNP in two credible sets of one disorder shares
-     one control set.
-  b. Builds a POOL of possible controls from the PGC3 SCZ core summary
-     statistics: every SNP the GWAS tested that is
-       - an SNV with an rs ID,
-       - common (minor allele frequency, MAF >= 1%),
-       - more than 1 Mb from any BD or SCZ locus (all Step 1 loci, any PIP),
-       - outside the extended MHC (chr6:25-34 Mb).
-     Using the GWAS's own SNP list means controls are the same kind of
-     SNP as candidates (genotyped or well imputed, common).
-  c. Gives every SNP (candidates and pool) the same two matching features,
-     both from the same sources so they are comparable:
-       - MAF from the PGC3 SCZ core CONTROL allele frequency (FCON column).
-         BD candidates get their MAF from this file too, by rs ID; BD
-         candidates missing from it cannot be matched and are logged.
-       - Distance to the nearest protein-coding gene TSS, from GENCODE v46
-         mapped to hg19 (gencode.v46lift37.basic.annotation.gtf.gz), using
-         hg19 positions for everything.
-     and puts each into bins:
-       MAF bins : 0.01-0.05, 0.05-0.10, ..., 0.45-0.50   (10 bins)
-       TSS bins : <1, 1-5, 5-10, 10-25, 25-50, 50-100, 100-250, 250-500,
-                  >=500 kb                               (9 log-spaced bins)
-  d. For each candidate, draws DRAW_PER_CANDIDATE controls at random from
-     the pool SNPs in the same (MAF bin, TSS bin) cell, without
-     replacement, so no control is used twice. A fixed seed makes the
-     draw reproducible.
-  e. Puts the drawn controls on GRCh38 with the SAME code as Step 2
-     (MyVariant lookup + allele matching, shared cache), then keeps the
-     first CONTROLS_PER_CANDIDATE (5) that resolved for each candidate.
-     More are drawn than needed so a few lookup failures don't leave a
-     candidate short.
-  f. Prints and saves a balance check: candidates vs controls should have
-     nearly the same MAF and TSS-distance distributions per disorder.
+Processing
+  a. Keep candidate rows with PIP >= 0.01.
+  b. Build a pool of common, SNV, non-MHC SNPs outside candidate loci.
+  c. Assign MAF and TSS-distance bins to candidates and pool SNPs.
+  d. Draw 7 controls per candidate from matching MAF/TSS bins.
+  e. Resolve controls through the shared Step 2 MyVariant cache.
+  f. Keep 5 resolved controls per candidate and save a balance summary.
 
-Differences from the written plan (on purpose, to keep it simple)
-  - Controls are NOT matched on chromosome. Chromosome has no expected
-    effect on regulatory scores, and matching on it makes cells too thin.
-  - MAF comes from the PGC3 SCZ core controls, not gnomAD, so candidates
-    and controls share one frequency source and one population.
+Outputs
+  background_hg38.csv     matched control SNPs in GRCh38
+  candidates_matched.csv  candidates and their control counts
+  step3_balance.csv       candidate/control balance summary
 
-Outputs (<repo>/data/interim/)
-  background_hg38.csv     one row per control SNP: which candidate it
-                          matches (disorder, matched_rsid), its GRCh38
-                          variant_id, MAF, TSS distance and bins
-  candidates_matched.csv  the Q1 candidates with their MAF, TSS distance,
-                          bins and number of controls found
-  step3_balance.csv       candidates vs controls summary per disorder
-
-Inputs (<repo>/data/raw/)
-  PGC3_SCZ_wave3.core.autosome.public.v3.vcf.tsv.gz   (already used in Step 1)
-  gencode.v46lift37.basic.annotation.gtf.gz           (downloaded
-      automatically on first run if missing; ~50 MB)
-
-Requirements:  pip install pandas numpy requests
-Run (from anywhere, after Steps 1 and 2):  python src/03_build_background.py
-===============================================================================
 """
 
 import gzip
@@ -86,9 +28,6 @@ import pandas as pd
 import requests
 
 
-# ---------------------------------------------------------------------------
-# SETTINGS
-# ---------------------------------------------------------------------------
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
@@ -125,10 +64,6 @@ TSS_LABELS = ["<1kb", "1-5kb", "5-10kb", "10-25kb", "25-50kb", "50-100kb",
               "100-250kb", "250-500kb", ">=500kb"]
 
 
-# ---------------------------------------------------------------------------
-# Reuse Step 2's MyVariant lookup and allele matching (same code, same
-# cache). Its file name starts with a digit, so it is loaded by path.
-# ---------------------------------------------------------------------------
 
 _spec = importlib.util.spec_from_file_location(
     "step2", os.path.join(SRC, "02_resolve_coords.py"))
@@ -136,9 +71,6 @@ step2 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(step2)
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def read_sumstats_header(path):
     """Return (lines to skip, column names) for a PGC .vcf.tsv.gz file.
@@ -174,9 +106,6 @@ def in_intervals(pos, starts, ends):
     return result
 
 
-# ---------------------------------------------------------------------------
-# c. Distance to the nearest protein-coding TSS (hg19)
-# ---------------------------------------------------------------------------
 
 def load_tss():
     """Return {chromosome (int): sorted array of TSS positions} from GENCODE.
@@ -185,7 +114,6 @@ def load_tss():
     Only protein-coding genes are used.
     """
     if not os.path.exists(GTF):
-        print(f"  downloading {GTF_URL}")
         with requests.get(GTF_URL, stream=True, timeout=300) as r:
             r.raise_for_status()
             with open(GTF, "wb") as fh:
@@ -206,8 +134,6 @@ def load_tss():
             pos = int(f[3]) if f[6] == "+" else int(f[4])
             tss.setdefault(int(chrom), []).append(pos)
     tss = {c: np.sort(np.array(v)) for c, v in tss.items()}
-    print(f"  TSS loaded: {sum(len(v) for v in tss.values())} "
-          f"protein-coding genes")
     return tss
 
 
@@ -237,9 +163,6 @@ def add_bins(df):
     return df[(df["maf"] >= MIN_MAF) & df["tss_dist"].notna()]
 
 
-# ---------------------------------------------------------------------------
-# b. Pool of possible controls (and MAF for every rs ID)
-# ---------------------------------------------------------------------------
 
 def load_pool_and_maf(exclude, wanted_rsids):
     """Read the SCZ core summary statistics once, in chunks.
@@ -259,7 +182,6 @@ def load_pool_and_maf(exclude, wanted_rsids):
 
     c_chr, c_id, c_pos = pick(["CHROM", "CHR"]), pick(["ID", "SNP"]), pick(["POS", "BP"])
     c_a1, c_a2, c_f = pick(["A1"]), pick(["A2"]), pick(["FCON", "FRQ_U", "EAF"])
-    print(f"  frequency column used: {c_f}")
 
     pool_parts, maf_parts = [], []
     for chunk in pd.read_csv(SCZ_SUMSTATS, sep="\t", skiprows=skip,
@@ -297,7 +219,6 @@ def load_pool_and_maf(exclude, wanted_rsids):
 
     pool = pd.concat(pool_parts, ignore_index=True).drop_duplicates("rsid")
     maf = pd.concat(maf_parts).drop_duplicates("rsid").set_index("rsid")["maf"]
-    print(f"  pool: {len(pool):,} common SNVs outside loci and MHC")
     return pool, maf
 
 
@@ -314,9 +235,6 @@ def build_exclusion():
     return exclude
 
 
-# ---------------------------------------------------------------------------
-# d. Draw controls cell by cell
-# ---------------------------------------------------------------------------
 
 def draw_controls(cands, pool, rng):
     """For each candidate, draw DRAW_PER_CANDIDATE pool SNPs from its
@@ -327,13 +245,8 @@ def draw_controls(cands, pool, rng):
         need = len(group) * DRAW_PER_CANDIDATE
         available = pool_cells.get(cell)
         if available is None or len(available) == 0:
-            print(f"  WARNING: no pool SNPs in cell {cell}; "
-                  f"{len(group)} candidates unmatched")
             continue
         replace = len(available) < need
-        if replace:
-            print(f"  WARNING: cell {cell} has {len(available)} pool SNPs "
-                  f"for {need} draws; sampling with replacement")
         picked = available.iloc[rng.choice(len(available), size=need,
                                            replace=replace)].copy()
         # Hand out the picked SNPs in order: candidate 1 gets the first 7...
@@ -347,21 +260,15 @@ def draw_controls(cands, pool, rng):
     return pd.concat(draws, ignore_index=True)
 
 
-# ---------------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------------
 
 def main():
     rng = np.random.default_rng(SEED)
-    print("\n=== Step 3: matched background ===")
 
     # a. Q1 candidates: PIP >= 0.01, one row per (disorder, rsid).
     cands = pd.read_csv(CANDIDATES_HG38)
     cands = (cands[cands["pip"] >= MIN_PIP]
              .drop_duplicates(["disorder", "rsid"])
              [["disorder", "rsid", "chr", "pos_hg19", "pip"]])
-    print(f"  candidates with PIP >= {MIN_PIP}:")
-    print(cands.groupby("disorder").size().to_string())
 
     # b. Pool + candidate MAF, from one pass over the summary statistics.
     exclude = build_exclusion()
@@ -370,11 +277,6 @@ def main():
     # c. Matching features for candidates and pool.
     tss = load_tss()
     cands["maf"] = cands["rsid"].map(maf)
-    missing = cands["maf"].isna()
-    if missing.any():
-        print(f"  {missing.sum()} candidates have no frequency in the SCZ "
-              f"sumstats and cannot be matched:")
-        print(cands[missing].groupby("disorder").size().to_string())
     cands["tss_dist"] = tss_distance(cands["chr"].to_numpy(),
                                      cands["pos_hg19"].to_numpy(), tss)
     pool["tss_dist"] = tss_distance(pool["chr"].to_numpy(),
@@ -384,8 +286,6 @@ def main():
 
     # d. Draw controls.
     draws = draw_controls(cands_b, pool, rng)
-    print(f"  drew {len(draws):,} controls "
-          f"({DRAW_PER_CANDIDATE} per candidate)")
 
     # e. GRCh38 + allele orientation with Step 2's code and cache.
     #    Step 2's orient() expects these columns, so fill them in.
@@ -394,9 +294,7 @@ def main():
     draws["chr"] = draws["chr"].astype(str)
     draws["z"] = np.nan                       # controls have no GWAS signal
     hits = step2.lookup_hg38(sorted(draws["rsid"].unique()))
-    resolved, dropped = step2.orient(draws, hits)
-    print(f"  resolved on GRCh38: {len(resolved):,} of {len(draws):,} "
-          f"(dropped {len(dropped):,})")
+    resolved, _ = step2.orient(draws, hits)
 
     # Keep the first 5 resolved controls per candidate, in draw order.
     resolved = (resolved.sort_values(["disorder", "matched_rsid", "draw_rank"])
@@ -412,9 +310,6 @@ def main():
     cands_b = cands_b.copy()
     cands_b["n_controls"] = [n.get((d, r), 0) for d, r in
                              zip(cands_b["disorder"], cands_b["rsid"])]
-    short = (cands_b["n_controls"] < CONTROLS_PER_CANDIDATE).sum()
-    print(f"  candidates with fewer than {CONTROLS_PER_CANDIDATE} "
-          f"controls: {short}")
 
     # f. Balance check: medians and means should be close per disorder.
     both = pd.concat([cands_b.assign(set="candidates"),
@@ -427,13 +322,10 @@ def main():
         tss_q25_kb=("tss_dist", lambda x: x.quantile(0.25) / 1000),
         tss_q75_kb=("tss_dist", lambda x: x.quantile(0.75) / 1000),
         share_tss_lt_10kb=("tss_dist", lambda x: (x < 10_000).mean()))
-    print("\n  Balance check (candidates and controls should look alike):")
-    print(balance.round(3).to_string())
 
     background.to_csv(OUT_BACKGROUND, index=False)
     cands_b.to_csv(OUT_CANDIDATES, index=False)
     balance.to_csv(OUT_BALANCE)
-    print(f"\nSaved {OUT_BACKGROUND}")
 
 
 if __name__ == "__main__":

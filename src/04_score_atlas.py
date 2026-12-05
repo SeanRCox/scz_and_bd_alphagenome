@@ -1,82 +1,22 @@
 """
-===============================================================================
-STEP 4: SCORE EVERY VARIANT WITH THE ALPHAGENOME ATLAS
-===============================================================================
+STEP 4: SCORE VARIANTS WITH THE ALPHAGENOME ATLAS
 
-Why this step exists
---------------------
-Q1-Q3 compare AlphaGenome's predicted effects across SNPs. This step asks
-the Atlas for those predictions once, for every candidate (Step 2) and
-every control (Step 3), and reduces them to a few numbers per variant.
+This scores every candidate and control variant and reduces the Atlas output
+to mean, maximum and brain-region metrics.
 
-What this script does
----------------------
-  a. Collects every unique variant_id ("chr7:2029867:G>A", GRCh38) from
-     candidates_hg38.csv (all PIPs: Q2 needs every credible-set SNP) and
-     background_hg38.csv.
-  b. Queries the Atlas in batches of BATCH_SIZE variants with five scorers:
-       DNASE, ATAC          chromatin accessibility (501 bp around the SNP)
-       RNA_SEQ              expression of each nearby gene (one row per gene)
-       SPLICE_SITE_USAGE    splice-site usage change (one row per gene)
-       AVI_SCORE            AlphaGenome Variant Impact, one overall score
-     After each batch the reduced scores are appended to a partial file,
-     so a crash or quota stop never loses finished work: rerunning the
-     script skips variants that are already done.
-  c. Brain tracks. Every Atlas track is one experiment in one biosample
-     (cell type or tissue). Tracks are assigned to a group by keywords in
-     the biosample name:
-       neuron      : "neuron"
-       glia        : astrocyte, oligodendrocyte, microglia
-       progenitor  : stem cell, progenitor, "neural cell", neuroepithelial,
-                     radial glia
-       tissue      : brain, cortex, cerebellum, hippocampus, caudate,
-                     putamen, accumbens, substantia nigra, hypothalamus,
-                     amygdala, thalamus
-     and dropped if the name mentions non-neural cells that live in the
-     brain (vasculature, smooth muscle, endothelial, pericyte, neural
-     crest, fibroblast, meninges). The final track list is saved to
-     brain_tracks.csv for review. To change it, create
-     data/interim/brain_biosamples_override.csv with columns
-     `biosample,group` (group = neuron/glia/progenitor/tissue/exclude)
-     and rerun with RESET=True below.
-  d. Reduces each scorer to numbers per variant, using the calibrated
-     QUANTILE scores (comparable across tracks and scorers), with sign
-     removed (|q|) unless the column says "signed":
-       <mod>_mean        mean |q| over all brain tracks   (PRIMARY score)
-       <mod>_max         max  |q| over all brain tracks   (sensitivity)
-       <mod>_signed      mean signed q over brain tracks  (direction;
-                         + = ALT increases the signal, for DNASE/ATAC/RNA)
-       <mod>_neuron, <mod>_glia, <mod>_progenitor, <mod>_tissue
-                         mean |q| within each group (for Q3)
-     where <mod> is dnase, atac, rna, splice.
-     Gene-level scorers need one gene per variant:
-       RNA_SEQ           the gene whose TSS is NEAREST the variant
-                         (GENCODE v46, GRCh38, the annotation the Atlas
-                         uses). The chosen gene is saved in rna_gene.
-       SPLICE_SITE_USAGE the largest value over the genes returned
-                         (splicing only changes in genes the SNP sits in;
-                         a variant with no gene nearby stays empty, NOT 0).
-  e. AVI: every column the Atlas returns is kept, prefixed avi_ (the
-     script prints the layout on the first batch).
-  f. AVI feature importance (which inputs drove each AVI score) is pulled
-     separately for a small set: Q2 positives (PIP >= 0.5) and the three
-     CRISPRi-supported SCZ SNPs. Saved in long format.
+Processing
+  a. Collect unique candidate and control variant IDs.
+  b. Query DNASE, ATAC, RNA_SEQ, SPLICE_SITE_USAGE and AVI_SCORE in batches.
+  c. Group brain tracks by biosample and exclude non-neural tissue tracks.
+  d. Reduce each scorer to calibrated quantile metrics.
+  e. Save AVI feature importance for Q2 positives and validated SNPs.
 
-Outputs (<repo>/data/interim/)
-  atlas_scores.csv          one row per variant_id, columns above
-  atlas_scores_partial.csv  running file used for resuming (can delete
-                            once atlas_scores.csv exists)
-  brain_tracks.csv          every track kept, with its biosample and group
-  avi_feature_importance.csv  variant_id, feature, value (small set)
+Outputs
+  atlas_scores.csv            one row per variant
+  atlas_scores_partial.csv    resumable batch output
+  brain_tracks.csv            included brain tracks and groups
+  avi_feature_importance.csv  feature importance for selected variants
 
-Inputs
-  data/interim/candidates_hg38.csv, data/interim/background_hg38.csv
-  data/raw/gencode.v46.basic.annotation.gtf.gz  (downloaded on first run)
-  ALPHAGENOME_API_KEY environment variable
-
-Requirements:  pip install alphagenome pandas numpy requests
-Run (from anywhere):  python src/04_score_atlas.py
-===============================================================================
 """
 
 import gzip
@@ -88,9 +28,6 @@ import pandas as pd
 import requests
 
 
-# ---------------------------------------------------------------------------
-# SETTINGS
-# ---------------------------------------------------------------------------
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW = os.path.join(ROOT, "data", "raw")
@@ -136,9 +73,6 @@ GROUP_WORDS = {
 GROUPS = ["neuron", "glia", "progenitor", "tissue"]
 
 
-# ---------------------------------------------------------------------------
-# Helpers: AnnData columns (names are found, not assumed)
-# ---------------------------------------------------------------------------
 
 def find_column(df, must_contain, prefer=None):
     """Return the first column whose lower-case name contains every word in
@@ -155,7 +89,6 @@ def score_matrix(ad):
     """Calibrated quantile scores if the Atlas sent them, else raw scores."""
     if "quantiles" in ad.layers:
         return np.asarray(ad.layers["quantiles"], dtype=float)
-    print("    WARNING: no 'quantiles' layer; using raw scores")
     return np.asarray(ad.X, dtype=float)
 
 
@@ -167,9 +100,6 @@ def variant_keys(ad):
     return ad.obs[col].astype(str).to_numpy()
 
 
-# ---------------------------------------------------------------------------
-# c. Brain track groups
-# ---------------------------------------------------------------------------
 
 def load_override():
     if os.path.exists(OVERRIDE):
@@ -200,14 +130,10 @@ def track_groups(var, override):
     return np.array(groups, dtype=object), names.to_numpy()
 
 
-# ---------------------------------------------------------------------------
-# d. Nearest gene for RNA_SEQ (GENCODE v46, GRCh38)
-# ---------------------------------------------------------------------------
 
 def load_gene_tss():
     """{gene_id without version: TSS} and {gene_name: TSS}, GRCh38."""
     if not os.path.exists(GTF38):
-        print(f"  downloading {GTF38_URL}")
         with requests.get(GTF38_URL, stream=True, timeout=300) as r:
             r.raise_for_status()
             with open(GTF38, "wb") as fh:
@@ -253,9 +179,6 @@ def nearest_gene_rows(ad, keys, tss_by_id, tss_by_name):
     return best.index.to_numpy(), best["gene"].to_numpy()
 
 
-# ---------------------------------------------------------------------------
-# d. Reduce one scorer's AnnData to per-variant columns
-# ---------------------------------------------------------------------------
 
 def reduce_scorer(mod, ad, groups, gene_tss=None):
     """Return a DataFrame indexed by variant_id with <mod>_* columns."""
@@ -309,9 +232,6 @@ def reduce_avi(ad):
     return out
 
 
-# ---------------------------------------------------------------------------
-# b. Atlas calls
-# ---------------------------------------------------------------------------
 
 def to_variants(variant_ids):
     """'chr7:2029867:G>A' -> alphagenome genome.Variant objects."""
@@ -330,21 +250,15 @@ def query_with_retry(client, variants, scorers, tries=4):
     for attempt in range(tries):
         try:
             return client.query_variants(variants, requested_scorers=scorers)
-        except Exception as e:                      # noqa: BLE001
+        except Exception:                           # noqa: BLE001
             wait = 30 * (attempt + 1)
-            print(f"    Atlas call failed ({type(e).__name__}: {e}); "
-                  f"retrying in {wait} s")
             time.sleep(wait)
     raise RuntimeError("Atlas failed repeatedly; rerun later (finished "
                        "batches are saved and will be skipped).")
 
 
-# ---------------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------------
 
 def main(client=None):
-    print("\n=== Step 4: AlphaGenome Atlas scores ===")
     if client is None:
         from alphagenome.atlas import atlas
         client = atlas.create(os.environ["ALPHAGENOME_API_KEY"])
@@ -353,9 +267,6 @@ def main(client=None):
     cands = pd.read_csv(CANDIDATES)
     bg = pd.read_csv(BACKGROUND)
     all_ids = sorted(set(cands["variant_id"]) | set(bg["variant_id"]))
-    print(f"  variants to score: {len(all_ids):,} "
-          f"({cands['variant_id'].nunique():,} candidates, "
-          f"{bg['variant_id'].nunique():,} controls)")
 
     # Resume: skip variants already in the partial file.
     done = set()
@@ -364,7 +275,6 @@ def main(client=None):
     elif os.path.exists(PARTIAL):
         os.remove(PARTIAL)
     todo = [v for v in all_ids if v not in done]
-    print(f"  already scored: {len(done):,}; to score now: {len(todo):,}")
 
     gene_tss = load_gene_tss()
     override = load_override()
@@ -373,7 +283,6 @@ def main(client=None):
 
     for start in range(0, len(todo), BATCH_SIZE):
         batch = todo[start:start + BATCH_SIZE]
-        t0 = time.time()
         res = query_with_retry(client, to_variants(batch), scorer_list)
 
         parts = []
@@ -384,24 +293,15 @@ def main(client=None):
                 track_tables[mod] = pd.DataFrame(
                     {"scorer": scorer, "track": ad.var_names.astype(str),
                      "biosample": names, "group": groups})
-                kept = track_tables[mod].dropna(subset=["group"])
-                print(f"  {scorer}: {len(kept)} brain tracks of {len(groups)} "
-                      f"({kept['group'].value_counts().to_dict()})")
             parts.append(reduce_scorer(mod, ad, groups, gene_tss))
 
         avi = res[AVI]
-        if start == 0:
-            print(f"  AVI layout: layers={list(avi.layers)}, "
-                  f"columns={list(avi.var_names)[:10]}")
         parts.append(reduce_avi(avi))
 
         table = pd.concat(parts, axis=1).reindex(batch)
         table.index.name = "variant_id"
         table.reset_index().to_csv(PARTIAL, mode="a", index=False,
                                    header=not os.path.exists(PARTIAL))
-        print(f"  batch {start // BATCH_SIZE + 1}/"
-              f"{-(-len(todo) // BATCH_SIZE)}: {len(batch)} variants "
-              f"in {time.time() - t0:.0f} s")
 
     if track_tables:
         pd.concat(track_tables.values()).dropna(subset=["group"]).to_csv(
@@ -413,15 +313,9 @@ def main(client=None):
     scores.index.name = "variant_id"
     scores.reset_index().to_csv(OUT_SCORES, index=False)
 
-    # Coverage check: share of variants with a value for each primary score.
-    print("\n  Coverage (share of variants with a score):")
-    for mod in SCORERS:
-        print(f"    {mod:7s} {scores[f'{mod}_mean'].notna().mean():.1%}")
-
     # f. AVI feature importance for a small set (positives + validated SNPs).
     small = cands.loc[(cands["label"] == "positive")
                       | cands["rsid"].isin(VALIDATED), "variant_id"].unique()
-    print(f"\n  AVI feature importance for {len(small)} variants")
     fi = query_with_retry(client, to_variants(list(small)), [AVI_FEATURES])
     ad = fi[AVI_FEATURES]
     long = pd.DataFrame(np.asarray(ad.X, dtype=float),
@@ -431,8 +325,6 @@ def main(client=None):
     long = long.reset_index().melt(id_vars="variant_id", var_name="feature",
                                    value_name="value")
     long.to_csv(OUT_AVI_FEAT, index=False)
-
-    print(f"\nSaved {OUT_SCORES}")
 
 
 if __name__ == "__main__":
